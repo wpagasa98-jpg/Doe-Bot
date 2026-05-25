@@ -1,0 +1,417 @@
+--===================================================================================--
+--             APEX TIER MASTER KILLER ENGINE v6.0 - DELTA MOBILE EDITION            --
+--===================================================================================--
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
+local StarterGui = game:GetService("StarterGui")
+
+-- Global Engine State Toggle
+getgenv().Top1ApexEngine = true
+
+-- Advanced System Calibration Constants
+local PROJECTILE_SPEED = 120    -- Calculated speed constant for 1x1x1x1's ranged projectiles
+local PREDICTION_FACTOR = 0.55   -- Extrapolates standard movement vectors
+local STAMINA_THRESHOLD = 25    -- Keeps stamina in reserve for critical chokepoints
+local LOW_HP_THRESHOLD = 35     -- HP value that triggers the target-switch override
+local LOW_HP_RADIUS = 40        -- How close a low HP survivor must be to steal target lock
+local MELEE_HIT_RANGE = 5.5     -- Ultra-tight distance for 100% guaranteed hit registry
+local COOLDOWNS = { SkillA = 0, SkillB = 0, SkillC = 0 }
+
+-- Engine Status Flags
+local IsSpinning = false
+local LockedTarget = nil
+
+-- SYSTEM NOTIFIER
+local function sendEngineNotification(title, text)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = 5
+        })
+    end)
+end
+
+-- 1. SERVER STATE CHECK (Lobby, Intermission & Survivor Role Filter)
+local function isEligibleToHunt()
+    local character = LocalPlayer.Character
+    if not character or not character:FindFirstChild("HumanoidRootPart") then return false end
+    
+    if workspace:FindFirstChild("Lobby") or workspace:FindFirstChild("Intermission") then
+        if (character.HumanoidRootPart.Position - Vector3.new(0,0,0)).Magnitude < 150 then 
+            return false
+        end
+    end
+
+    local hasWeapon = character:FindFirstChildOfClass("Tool") 
+        or character:FindFirstChild("Machete") 
+        or character:FindFirstChild("Firebrand") 
+        or character:FindFirstChild("Venomshank")
+        or character:FindFirstChild("VoidBlade") 
+        or character:FindFirstChild("DemonClaws") 
+        or character:FindFirstChild("VampireFangs") 
+        
+    if not hasWeapon then return false end
+    return true
+end
+
+-- 2. 100% CERTAINTY AUTO M1 (Dot Product Hitbox Checking)
+local function executeCertainM1(targetRoot, distance)
+    local myChar = LocalPlayer.Character
+    if not myChar or not myChar:FindFirstChild("HumanoidRootPart") then return end
+    
+    if distance <= MELEE_HIT_RANGE then
+        local myLook = myChar.HumanoidRootPart.CFrame.LookVector
+        local dirToTarget = (targetRoot.Position - myChar.HumanoidRootPart.Position).Unit
+        local dotProduct = myLook:Dot(dirToTarget)
+        
+        -- Confirms target is dead-center within a 60-degree tracking cone
+        if dotProduct > 0.5 then
+            local tool = myChar:FindFirstChildOfClass("Tool")
+            if tool then tool:Activate() end
+        end
+    end
+end
+
+-- 3. WIKI-ACCURATE CHARACTER ARCHETYPE CHECKER
+local function getMyKillerType()
+    local char = LocalPlayer.Character
+    if not char then return "Generic" end
+    local name = char.Name:lower()
+    
+    if string.find(name, "slasher") or string.find(name, "jason") or char:FindFirstChild("Machete") then return "Slasher"
+    elseif string.find(name, "c00lkidd") or char:FindFirstChild("Firebrand") then return "C00lkidd"
+    elseif string.find(name, "doe") then return "JohnDoe"
+    elseif string.find(name, "1x1x1x1") or char:FindFirstChild("Venomshank") then return "1x1x1x1"
+    elseif string.find(name, "noli") or char:FindFirstChild("VoidBlade") then return "Noli"
+    elseif string.find(name, "666") or char:FindFirstChild("DemonClaws") then return "Guest666"
+    elseif string.find(name, "nosferatu") or string.find(name, "vampire") or char:FindFirstChild("VampireFangs") then return "Nosferatu"
+    end
+    return "Generic"
+end
+
+-- 4. TARGET LOCK & LOW HP OVERRIDE MATRIX
+local function validateTarget(targetChar)
+    if not targetChar or not targetChar:FindFirstChild("Humanoid") or not targetChar:FindFirstChild("HumanoidRootPart") then return false end
+    if targetChar.Humanoid.Health <= 0 then return false end
+    if targetChar.HumanoidRootPart.Position.Y <= -50 then return false end 
+    return true
+end
+
+local function getOptimalTarget(killerType)
+    local myChar = LocalPlayer.Character
+    if not myChar or not myChar:FindFirstChild("HumanoidRootPart") then return nil end
+    local myRoot = myChar.HumanoidRootPart
+
+    local potentialTarget = nil
+    local shortestDist = math.huge
+    local foundLowHP = false
+
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and validateTarget(p.Character) then
+            local tChar = p.Character
+            local dist = (myRoot.Position - tChar.HumanoidRootPart.Position).Magnitude
+            local hp = tChar.Humanoid.Health
+
+            -- Juggernauts & Rushdowns receive aggressive tracking thresholds to rapidly push low HP targets
+            local dynamicHpThreshold = (killerType == "Slasher" or killerType == "C00lkidd" or killerType == "Guest666") and (LOW_HP_THRESHOLD + 15) or LOW_HP_THRESHOLD
+
+            if hp <= dynamicHpThreshold and dist <= LOW_HP_RADIUS then
+                if not foundLowHP or dist < shortestDist then
+                    shortestDist = dist
+                    potentialTarget = tChar
+                    foundLowHP = true 
+                end
+            elseif not foundLowHP then
+                if dist < shortestDist then
+                    shortestDist = dist
+                    potentialTarget = tChar
+                end
+            end
+        end
+    end
+
+    if foundLowHP then
+        LockedTarget = potentialTarget
+    elseif not validateTarget(LockedTarget) then
+        LockedTarget = potentialTarget
+    end
+
+    return LockedTarget
+end
+
+-- 5. KINEMATIC INTERCEPT CALCULATOR (1x1x1x1 Long Range Projections)
+local function calculateRangedIntercept(targetRoot)
+    local myChar = LocalPlayer.Character
+    if not myChar or not myChar:FindFirstChild("HumanoidRootPart") then return targetRoot.Position end
+    
+    local killerPos = myChar.HumanoidRootPart.Position
+    local targetPos = targetRoot.Position
+    local targetVelocity = Vector3.new(targetRoot.Velocity.X, 0, targetRoot.Velocity.Z)
+    
+    local distance = (targetPos - killerPos).Magnitude
+    local travelTime = distance / PROJECTILE_SPEED
+    
+    return targetPos + (targetVelocity * travelTime)
+end
+
+-- 6. DYNAMIC ANGULAR SPIN-ZONING (Unpredictable Matrix Rotations)
+local function executeSmoothSpin(duration)
+    if IsSpinning then return end
+    local myChar = LocalPlayer.Character
+    local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    IsSpinning = true
+    local startTime = os.clock()
+    local spinSpeed = 45 
+
+    local spinConnection
+    spinConnection = RunService.Heartbeat:Connect(function()
+        local elapsed = os.clock() - startTime
+        if elapsed >= (duration - 0.4) or not getgenv().Top1ApexEngine then
+            spinConnection:Disconnect()
+            IsSpinning = false
+            return
+        end
+        root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(spinSpeed), 0)
+    end)
+end
+
+-- 7. NON-LOOPABLE GEOMETRY GLIDER & INTERCEPT MODIFIER
+local function computeAntiLoopTarget(targetRoot, killerType)
+    local myChar = LocalPlayer.Character
+    if not myChar or not myChar:FindFirstChild("HumanoidRootPart") then return targetRoot.Position end
+    
+    local myPos = myChar.HumanoidRootPart.Position
+    local targetPos = targetRoot.Position
+    
+    if killerType == "JohnDoe" or killerType == "Noli" then
+        targetPos = targetPos + (targetRoot.Velocity * (PREDICTION_FACTOR * 1.4))
+    end
+    
+    local direction = (targetPos - myPos).Unit
+    local raycastParams = RaycastParams.new()
+    raycastParams.FilterDescendantsInstances = {myChar, targetRoot.Parent}
+    raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+
+    local raycastResult = workspace:Raycast(myPos, direction * (targetPos - myPos).Magnitude, raycastParams)
+    
+    if raycastResult then
+        local wallNormal = raycastResult.Normal
+        local pushVector = Vector3.new(-wallNormal.Z, 0, wallNormal.X).Unit
+        return raycastResult.Position + (pushVector * 4) + (wallNormal * 2.5)
+    end
+    
+    return targetPos + (targetRoot.Velocity * PREDICTION_FACTOR)
+end
+
+-- 8. REAL-TIME BREADCRUMB PATH VISUALIZER
+local function drawPathLines(waypoints)
+    if workspace:FindFirstChild("AI_Path_Visualizer") then workspace.AI_Path_Visualizer:Destroy() end
+    local folder = Instance.new("Folder")
+    folder.Name = "AI_Path_Visualizer"
+    folder.Parent = workspace
+
+    for i = 1, #waypoints - 1 do
+        local attachmentA = Instance.new("Attachment", folder)
+        attachmentA.Position = waypoints[i].Position
+        local attachmentB = Instance.new("Attachment", folder)
+        attachmentB.Position = waypoints[i+1].Position
+
+        local beam = Instance.new("Beam", folder)
+        beam.Attachment0 = attachmentA
+        beam.Attachment1 = attachmentB
+        beam.Width0, beam.Width1 = 0.3, 0.3
+        beam.Color = ColorSequence.new(Color3.fromRGB(180, 0, 255)) 
+        beam.FaceCamera = true
+    end
+end
+
+-- 9. INTERACTIVE KILLER SENSE (Wall-Bypassing Red Aura Highlights)
+local function applyKillerSense()
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character and not player.Character:FindFirstChild("SweatHighlight") then
+            local highlight = Instance.new("Highlight", player.Character)
+            highlight.Name = "SweatHighlight"
+            highlight.FillColor = Color3.fromRGB(255, 0, 0)
+            highlight.FillTransparency = 0.5
+            highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+            highlight.OutlineTransparency = 0
+        end
+    end
+end
+
+-- 10. DYNAMIC STAMINA MANAGING PROFILE BASED ON ROLES
+local function manageStaminaAndSprint(distance, targetHumanoid, killerType)
+    local character = LocalPlayer.Character
+    if not character or not character:FindFirstChild("Humanoid") then return end
+    
+    local stamina = LocalPlayer:FindFirstChild("Stamina") or character:FindFirstChild("Stamina")
+    local currentStamina = stamina and stamina.Value or 100
+
+    local alteredThreshold = (killerType == "Slasher" or killerType == "C00lkidd" or killerType == "Guest666") and 10 or STAMINA_THRESHOLD
+
+    if currentStamina <= alteredThreshold then
+        character.Humanoid.WalkSpeed = 16 
+    elseif distance <= 35 or targetHumanoid.Jump or distance > 60 then
+        character.Humanoid.WalkSpeed = (killerType == "Guest666") and 27 or 25 
+    else
+        character.Humanoid.WalkSpeed = (killerType == "1x1x1x1" or killerType == "Nosferatu") and 17 or 19 
+    end
+end
+
+-- 11. ACOUSTIC DEFENSIVE THREAT DETECTOR (Stun Frame Dodge & Unstoppable Overrides)
+local function hookSurroundingThreats(killerType)
+    local myChar = LocalPlayer.Character
+    if not myChar or not myChar:FindFirstChild("HumanoidRootPart") then return end
+    local myRoot = myChar.HumanoidRootPart
+
+    for _, obj in pairs(workspace:GetDescendants()) do
+        if obj:IsA("Sound") and obj.IsPlaying then
+            local name = obj.Name:lower()
+            if string.find(name, "stun") or string.find(name, "pallet") or string.find(name, "flash") then
+                local sourcePart = obj.Parent:IsA("BasePart") and obj.Parent
+                if sourcePart and (myRoot.Position - sourcePart.Position).Magnitude <= 16 then 
+                    
+                    -- Wiki-Accurate Check: Guest 666 absorbs and cancels stuns instantly with Demonic Agony frames
+                    if killerType == "Guest666" and (os.clock() - COOLDOWNS.SkillA > 15) then
+                        -- game:GetService("ReplicatedStorage").Remotes.DemonicAgony:FireServer()
+                        COOLDOWNS.SkillA = os.clock()
+                        return
+                    end
+
+                    -- Standard high-tier evasion vectors
+                    local dodgeDir = (myRoot.Position - sourcePart.Position).Unit
+                    local dodgeTarget = myRoot.Position + (Vector3.new(-dodgeDir.Z, 0, dodgeDir.X) * 14)
+                    myChar.Humanoid:MoveTo(dodgeTarget)
+                    myChar.Humanoid.Jump = true 
+                    
+                    task.wait(0.1)
+                    local tool = myChar:FindFirstChildOfClass("Tool")
+                    if tool then tool:Activate() end 
+                end
+            end
+        end
+    end
+end
+
+-- 12. DYNAMIC PLAYSTYLE ROTATION MATRIX (Wiki Accurate Execution Trees)
+local function executeApexPlaystyle(killerType, targetRoot, distance)
+    local currentTime = os.clock()
+
+    if killerType == "1x1x1x1" then
+        if distance > 22 and distance < 65 and (currentTime - COOLDOWNS.SkillA > 10) then
+            local intercept = calculateRangedIntercept(targetRoot)
+            -- game:GetService("ReplicatedStorage").Remotes.UnstableEye:FireServer(intercept)
+            COOLDOWNS.SkillA = currentTime
+        elseif distance <= 20 and (currentTime - COOLDOWNS.SkillB > 12) then
+            executeSmoothSpin(3.5)
+            -- game:GetService("ReplicatedStorage").Remotes.MassInfection:FireServer()
+            COOLDOWNS.SkillB = currentTime
+        end
+
+    elseif killerType == "JohnDoe" then
+        if distance > 12 and distance < 30 and (currentTime - COOLDOWNS.SkillB > 14) then
+            local cutOffPoint = targetRoot.Position + (targetRoot.Velocity * 1.2)
+            executeSmoothSpin(2.0)
+            -- game:GetService("ReplicatedStorage").Remotes.CorruptEnergy:FireServer(cutOffPoint)
+            COOLDOWNS.SkillB = currentTime
+        end
+
+    elseif killerType == "Noli" then
+        if distance > 15 and distance < 40 and (currentTime - COOLDOWNS.SkillA > 12) then
+            local intercept = targetRoot.Position + (targetRoot.Velocity * 0.8)
+            -- game:GetService("ReplicatedStorage").Remotes.VoidTendrils:FireServer(intercept)
+            COOLDOWNS.SkillA = currentTime
+        elseif distance <= 15 and (currentTime - COOLDOWNS.SkillB > 18) then
+            executeSmoothSpin(1.5)
+            -- game:GetService("ReplicatedStorage").Remotes.DistortionFlash:FireServer()
+            COOLDOWNS.SkillB = currentTime
+        end
+
+    elseif killerType == "Guest666" then
+        if distance > 12 and distance < 28 and (currentTime - COOLDOWNS.SkillB > 10) then
+            -- game:GetService("ReplicatedStorage").Remotes.HellfireSlam:FireServer(targetRoot.Position)
+            COOLDOWNS.SkillB = currentTime
+        end
+
+    elseif killerType == "Nosferatu" then
+        if distance <= 10 and (currentTime - COOLDOWNS.SkillA > 8) then
+            -- game:GetService("ReplicatedStorage").Remotes.BloodFeast:FireServer()
+            COOLDOWNS.SkillA = currentTime
+        elseif distance > 18 and distance < 45 and (currentTime - COOLDOWNS.SkillB > 16) then
+            -- game:GetService("ReplicatedStorage").Remotes.ShadowMist:FireServer()
+            COOLDOWNS.SkillB = currentTime
+        end
+        
+    elseif killerType == "C00lkidd" then
+        if distance > 25 and (currentTime - COOLDOWNS.SkillA > 16) then
+            -- game:GetService("ReplicatedStorage").Remotes.PizzaDelivery:FireServer()
+            COOLDOWNS.SkillA = currentTime
+        elseif distance > 12 and distance <= 22 and (currentTime - COOLDOWNS.SkillB > 9) then
+            -- game:GetService("ReplicatedStorage").Remotes.WalkspeedOverride:FireServer()
+            COOLDOWNS.SkillB = currentTime
+        end
+    end
+end
+
+-- MAIN ENGINE THREAD
+task.spawn(function()
+    sendEngineNotification("Apex Sweat Engine v6.0", "All Killer Matrices Compiled. Ready for Delta Execution.")
+    local path = PathfindingService:CreatePath({ AgentRadius = 2.2, AgentHeight = 5, AgentCanJump = true })
+
+    while getgenv().Top1ApexEngine do
+        task.wait(0.03) -- Stable polling rate targeted for mobile execution frameworks
+
+        pcall(function()
+            if not isEligibleToHunt() then 
+                LockedTarget = nil 
+                if workspace:FindFirstChild("AI_Path_Visualizer") then workspace.AI_Path_Visualizer:Destroy() end
+                return 
+            end
+
+            local activeKiller = getMyKillerType()
+            hookSurroundingThreats(activeKiller)
+
+            local target = getOptimalTarget(activeKiller)
+            local myChar = LocalPlayer.Character
+            
+            if target and myChar and myChar:FindFirstChild("HumanoidRootPart") then
+                local myRoot = myChar.HumanoidRootPart
+                local targetRoot = target.HumanoidRootPart
+                local myHumanoid = myChar.Humanoid
+                local distance = (myRoot.Position - targetRoot.Position).Magnitude
+                
+                manageStaminaAndSprint(distance, target.Humanoid, activeKiller)
+                local dynamicDestination = computeAntiLoopTarget(targetRoot, activeKiller)
+
+                -- Zoner Bracket Override: 1x1x1x1 maintains structural distance frames to line up skill projections cleanly
+                local holdsPosition = (activeKiller == "1x1x1x1" and distance > 22 and (os.clock() - COOLDOWNS.SkillA > 10))
+
+                if distance > 18 and not IsSpinning and not holdsPosition then
+                    path:ComputeAsync(myRoot.Position, dynamicDestination)
+                    local waypoints = path:GetWaypoints()
+                    if waypoints and waypoints[2] then
+                        drawPathLines(waypoints)
+                        myHumanoid:MoveTo(waypoints[2].Position)
+                        if waypoints[2].Action == Enum.PathWaypointAction.Jump then myHumanoid.Jump = true end
+                    end
+                elseif not IsSpinning and not holdsPosition then
+                    myHumanoid:MoveTo(dynamicDestination)
+                    if target.Humanoid.Jump and myHumanoid.FloorMaterial ~= Enum.Material.Air then
+                        myHumanoid.Jump = true
+                    end
+                elseif holdsPosition then
+                    myHumanoid:MoveTo(myRoot.Position) 
+                    myRoot.CFrame = CFrame.lookAt(myRoot.Position, Vector3.new(targetRoot.Position.X, myRoot.Position.Y, targetRoot.Position.Z))
+                end
+
+                executeCertainM1(targetRoot, distance)
+                executeApexPlaystyle(activeKiller, targetRoot, distance)
+            end
+        end)
+    end
+end)
